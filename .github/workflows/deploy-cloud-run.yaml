@@ -1,0 +1,135 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      service_name:
+        description: 'Cloud Run service name'
+        required: false
+        default: 'backend-service'
+      region:
+        description: 'GCP region'
+        required: false
+        default: 'us-central1'
+      image:
+        description: 'Image name (without registry/project)'
+        required: false
+        default: 'backend-app'
+      registry:
+        description: 'Registry type: gcr or artifact'
+        required: false
+        default: 'gcr'
+      artifact_repo:
+        description: 'Artifact Registry repository name (for artifact)'
+        required: false
+        default: 'backend-repo'
+      artifact_location:
+        description: 'Artifact Registry location (e.g. us-central1)'
+        required: false
+        default: 'us-central1'
+
+env:
+  GCP_PROJECT: ${{ secrets.GCP_PROJECT }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v1
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v1
+        with:
+          project_id: ${{ env.GCP_PROJECT }}
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Configure Docker auth for registry
+        run: |
+          REGISTRY_TYPE="${{ github.event.inputs.registry }}"
+          if [ -z "$REGISTRY_TYPE" ]; then REGISTRY_TYPE=gcr; fi
+          if [ "$REGISTRY_TYPE" = "artifact" ]; then
+            LOCATION="${{ github.event.inputs.artifact_location }}"
+            if [ -z "$LOCATION" ]; then LOCATION=us-central1; fi
+            gcloud auth configure-docker ${LOCATION}-docker.pkg.dev --quiet
+          else
+            gcloud auth configure-docker --quiet
+          fi
+
+      - name: Build, tag and push container image (automated tags)
+        env:
+          GCP_PROJECT: ${{ env.GCP_PROJECT }}
+        run: |
+          set -euo pipefail
+          SERVICE_NAME="${{ github.event.inputs.service_name }}"
+          REGION="${{ github.event.inputs.region }}"
+          IMAGE_NAME="${{ github.event.inputs.image }}"
+          REGISTRY_TYPE="${{ github.event.inputs.registry }}"
+          ARTIFACT_REPO="${{ github.event.inputs.artifact_repo }}"
+          ARTIFACT_LOCATION="${{ github.event.inputs.artifact_location }}"
+
+          if [ -z "$SERVICE_NAME" ]; then SERVICE_NAME=backend-service; fi
+          if [ -z "$REGION" ]; then REGION=us-central1; fi
+          if [ -z "$IMAGE_NAME" ]; then IMAGE_NAME=backend-app; fi
+          if [ -z "$REGISTRY_TYPE" ]; then REGISTRY_TYPE=gcr; fi
+          if [ -z "$ARTIFACT_REPO" ]; then ARTIFACT_REPO=backend-repo; fi
+          if [ -z "$ARTIFACT_LOCATION" ]; then ARTIFACT_LOCATION=us-central1; fi
+
+          SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
+          REF="$GITHUB_REF"
+          TAGS=""
+          if [[ "$REF" == refs/tags/* ]]; then
+            REF_TAG=${REF#refs/tags/}
+            TAGS="$SHORT_SHA $REF_TAG"
+          else
+            BRANCH=${REF#refs/heads/}
+            BRANCH_SAFE=${BRANCH//\//-}
+            if [ "$BRANCH_SAFE" = "main" ] || [ "$BRANCH_SAFE" = "master" ]; then
+              TAGS="$SHORT_SHA latest"
+            else
+              TAGS="$SHORT_SHA $BRANCH_SAFE"
+            fi
+          fi
+
+          if [ "$REGISTRY_TYPE" = "artifact" ]; then
+            IMAGE_BASE="${ARTIFACT_LOCATION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}"
+          else
+            IMAGE_BASE="gcr.io/${GCP_PROJECT}/${IMAGE_NAME}"
+          fi
+
+          # Build with multiple tags in one docker build invocation
+          BUILD_ARGS=""
+          for t in $TAGS; do
+            BUILD_ARGS+=" -t ${IMAGE_BASE}:$t"
+          done
+
+          echo "Building image with tags: $TAGS"
+          # shellcheck disable=SC2086
+          docker build $BUILD_ARGS -f backend/Dockerfile backend
+
+          for t in $TAGS; do
+            echo "Pushing ${IMAGE_BASE}:$t"
+            docker push ${IMAGE_BASE}:$t
+          done
+
+          # canonical image used for Cloud Run deploy (short SHA)
+          IMAGE_URI=${IMAGE_BASE}:${SHORT_SHA}
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+          echo "SERVICE_NAME=$SERVICE_NAME" >> $GITHUB_ENV
+          echo "REGION=$REGION" >> $GITHUB_ENV
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy "$SERVICE_NAME" \
+            --image "$IMAGE_URI" \
+            --region "$REGION" \
+            --platform managed \
+            --allow-unauthenticated \
+            --quiet
